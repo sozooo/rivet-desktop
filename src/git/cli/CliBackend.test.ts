@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { remoteOnly } from "../branches";
 import { lfsPatterns, needsLfs, tooLarge } from "../lfs";
+import { selectionOf } from "../paths";
 import type { FileChange } from "../types";
 import { CliBackend } from "./CliBackend";
 import { cleanup, git, makeRepo, nodeRunner, write } from "./testRepo";
@@ -38,7 +39,11 @@ describe("CliBackend on a real repository", () => {
     const [file] = snapshot.files;
     expect(file.path).toBe("Текстуры/дерево notes.txt");
     expect(file.status).toBe("added");
-    expect(file.hunks[0].lines.map((l) => l.text)).toEqual(["кора", "листья"]);
+    // A snapshot lists names; what changed in a file is read for that file.
+    expect(file.hunks).toEqual([]);
+    const read = await backend.changedFile(file.path);
+    expect(read?.hunks[0].lines.map((l) => l.text)).toEqual(["кора", "листья"]);
+    expect(await backend.changedFile("Missing.txt")).toBeNull();
 
     await backend.commit({ summary: "First", description: "Body text" }, "all");
     snapshot = await backend.snapshot();
@@ -61,28 +66,44 @@ describe("CliBackend on a real repository", () => {
       lines(30, { 1: "changed top", 27: "changed bottom" }),
     );
 
-    let [file] = (await backend.snapshot()).files;
+    const path = "Assets/Player.cs";
+    // The list tells what is selected without reading the file's hunks.
+    const listed = async () => {
+      const [{ hunks, ...file }] = (await backend.snapshot()).files;
+      expect(hunks).toEqual([]);
+      return selectionOf({ ...file, hunks });
+    };
+    expect(await listed()).toBe("none");
+    let file = (await backend.changedFile(path))!;
     expect(file.hunks).toHaveLength(2);
-    await backend.setStaged(file.path, true, 1);
-    [file] = (await backend.snapshot()).files;
+    await backend.setStaged(path, true, 1);
+    expect(await listed()).toBe("partial");
+    file = (await backend.changedFile(path))!;
     // Selected hunks come first.
     expect(file.hunks.map((h) => h.staged)).toEqual([true, false]);
     expect(file.hunks[0].lines.some((l) => l.text === "changed bottom")).toBe(
       true,
     );
 
-    await backend.setStaged(file.path, false, 0);
-    [file] = (await backend.snapshot()).files;
+    await backend.setStaged(path, false, 0);
+    expect(await listed()).toBe("none");
+    file = (await backend.changedFile(path))!;
     expect(file.hunks.map((h) => h.staged)).toEqual([false, false]);
 
-    await backend.setStaged(file.path, true, 0);
+    // Right after a snapshot the hunks are read for the asking.
+    await backend.setStaged(path, true, 0);
+    await backend.setStaged(path, true, 1);
+    expect(await listed()).toBe("all");
+    await backend.setStaged(path, false, 1);
+    expect(await listed()).toBe("partial");
     await backend.commit(message("Top only"), "staged");
     const snapshot = await backend.snapshot();
     expect(snapshot.files).toHaveLength(1);
-    expect(snapshot.files[0].hunks).toHaveLength(1);
-    expect(
-      snapshot.files[0].hunks[0].lines.some((l) => l.text === "changed bottom"),
-    ).toBe(true);
+    file = (await backend.changedFile(path))!;
+    expect(file.hunks).toHaveLength(1);
+    expect(file.hunks[0].lines.some((l) => l.text === "changed bottom")).toBe(
+      true,
+    );
     expect(git(dir, "show", "HEAD:Assets/Player.cs")).toContain("changed top");
   });
 
@@ -105,7 +126,8 @@ describe("CliBackend on a real repository", () => {
     write(dir, "Art/Hero.png", after);
 
     let [file] = (await backend.snapshot()).files;
-    expect(file).toMatchObject({
+    expect(file).toMatchObject({ path: "Art/Hero.png", staged: false });
+    expect(await backend.changedFile(file.path)).toMatchObject({
       path: "Art/Hero.png",
       binary: true,
       hunks: [],
@@ -197,6 +219,72 @@ describe("CliBackend on a real repository", () => {
     expect(git(dir, "status", "--porcelain")).toBe("");
   });
 
+  it("lists a commit's files by name and reads one file's diff when asked", async () => {
+    const { dir, backend } = await repoWithCommit();
+    write(dir, "Assets/Player.cs", lines(30, { 4: "changed" }));
+    git(dir, "mv", "README.md", "Docs [draft].md");
+    write(dir, "Assets/New Scene.unity", "scene\n");
+    git(dir, "add", "-A");
+    git(dir, "commit", "-q", "-m", "Second");
+    const [{ sha }] = (await backend.snapshot()).commits;
+
+    // Names and statuses only: the whole diff of a big commit would not fit in memory.
+    expect(await backend.commitFiles(sha)).toEqual([
+      { path: "Assets/New Scene.unity", status: "added", hunks: [] },
+      { path: "Assets/Player.cs", status: "modified", hunks: [] },
+      {
+        path: "Docs [draft].md",
+        oldPath: "README.md",
+        status: "renamed",
+        hunks: [],
+      },
+    ]);
+
+    const changed = await backend.commitFile(sha, "Assets/Player.cs");
+    expect(changed?.status).toBe("modified");
+    expect(
+      changed?.hunks
+        .flatMap((h) => h.lines)
+        .filter((l) => l.kind !== "context"),
+    ).toEqual([
+      { kind: "del", text: "line 5" },
+      { kind: "add", text: "changed" },
+    ]);
+    const added = await backend.commitFile(sha, "Assets/New Scene.unity");
+    expect(added?.status).toBe("added");
+    expect(added?.hunks[0].lines).toEqual([{ kind: "add", text: "scene" }]);
+    const renamed = await backend.commitFile(
+      sha,
+      "Docs [draft].md",
+      "README.md",
+    );
+    expect(renamed).toMatchObject({
+      status: "renamed",
+      oldPath: "README.md",
+      hunks: [],
+    });
+    expect(await backend.commitFile(sha, "Assets/Missing.cs")).toBeNull();
+  });
+
+  it("shows a file too large to compare line by line as binary", async () => {
+    const { dir, backend } = await repoWithCommit();
+    write(dir, "Assets/Atlas.asset", "0123456789abcdef\n".repeat(2_100_000));
+    write(dir, "note.txt", "small\n");
+    git(dir, "add", "-A");
+    git(dir, "commit", "-q", "-m", "Font atlas");
+    const [{ sha }] = (await backend.snapshot()).commits;
+
+    expect((await backend.commitFiles(sha)).map((f) => f.path)).toEqual([
+      "Assets/Atlas.asset",
+      "note.txt",
+    ]);
+    expect(await backend.commitFile(sha, "Assets/Atlas.asset")).toMatchObject({
+      status: "added",
+      binary: true,
+      hunks: [],
+    });
+  });
+
   it("stashes everything, including new files, and restores it", async () => {
     const { dir, backend } = await repoWithCommit();
     write(dir, "Assets/Player.cs", lines(30, { 3: "work" }));
@@ -211,10 +299,22 @@ describe("CliBackend on a real repository", () => {
       message: "Changes on main",
       fileCount: 2,
     });
-    expect((await backend.stashFiles(0)).map((f) => f.path).sort()).toEqual([
-      "Art/sketch.txt",
-      "Assets/Player.cs",
+    // The list has names; a file's hunks are read for that file, new files too.
+    expect(
+      (await backend.stashFiles(0)).sort((x, y) => (x.path < y.path ? -1 : 1)),
+    ).toEqual([
+      { path: "Art/sketch.txt", status: "added", hunks: [] },
+      { path: "Assets/Player.cs", status: "modified", hunks: [] },
     ]);
+    const changed = await backend.stashFile(0, "Assets/Player.cs");
+    expect(
+      changed?.hunks.flatMap((h) => h.lines).filter((l) => l.kind === "add"),
+    ).toEqual([{ kind: "add", text: "work" }]);
+    expect(await backend.stashFile(0, "Art/sketch.txt")).toMatchObject({
+      status: "added",
+      hunks: [{ lines: [{ kind: "add", text: "draft" }] }],
+    });
+    expect(await backend.stashFile(0, "Missing.txt")).toBeNull();
 
     await backend.stashPop(0);
     snapshot = await backend.snapshot();
@@ -383,14 +483,17 @@ describe("CliBackend conflicts", () => {
       conflict: { mine: true, theirs: true },
     });
     // Text conflicts show how their version differs from mine.
-    const changed = files["Assets/Player.cs"].hunks[0].lines.filter(
-      (l) => l.kind !== "context",
-    );
+    const read = await backend.changedFile("Assets/Player.cs");
+    expect(read?.conflict).toEqual({ mine: true, theirs: true });
+    const changed = read?.hunks[0].lines.filter((l) => l.kind !== "context");
     expect(changed).toEqual([
       { kind: "del", text: "mine" },
       { kind: "add", text: "theirs" },
     ]);
     expect(files["Art/Hero.png"]).toMatchObject({
+      conflict: { mine: true, theirs: true },
+    });
+    expect(await backend.changedFile("Art/Hero.png")).toMatchObject({
       binary: true,
       conflict: { mine: true, theirs: true },
     });
@@ -495,10 +598,9 @@ describe("CliBackend conflicts", () => {
       mine: true,
       theirs: false,
     });
-    expect(files["Assets/Player.cs"].hunks[0].lines).toContainEqual({
-      kind: "del",
-      text: "mine",
-    });
+    expect(
+      (await backend.changedFile("Assets/Player.cs"))?.hunks[0].lines,
+    ).toContainEqual({ kind: "del", text: "mine" });
 
     await backend.resolveConflict("Assets/Player.cs", "mine");
     expect(git(dir, "show", ":Assets/Player.cs")).toContain("mine");
@@ -545,9 +647,12 @@ describe("CliBackend and large files", () => {
     const files = byPath(snapshot.files);
     expect(files["Art/Rock.png"].lfs).toBe(true);
     // .gitattributes is a change to save like any other.
-    expect(files[".gitattributes"].hunks[0].lines.map((l) => l.text)).toContain(
-      "*.png filter=lfs diff=lfs merge=lfs -text",
-    );
+    expect(files[".gitattributes"]).toBeDefined();
+    expect(
+      (await backend.changedFile(".gitattributes"))?.hunks[0].lines.map(
+        (l) => l.text,
+      ),
+    ).toContain("*.png filter=lfs diff=lfs merge=lfs -text");
     // The file selected before now sits in the index as an LFS pointer.
     expect(git(dir, "show", ":Art/Tree.psd")).toMatch(
       /^version https:\/\/git-lfs/,

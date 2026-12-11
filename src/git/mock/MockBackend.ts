@@ -10,7 +10,7 @@ import type { GitBackend, TransferOptions } from "../backend";
 import { localName } from "../branches";
 import { isConflicted } from "../conflicts";
 import { SMART_MERGE_EXTENSIONS, tooLarge } from "../lfs";
-import { extension } from "../paths";
+import { extension, selectionOf } from "../paths";
 import type {
   Commit,
   CommitMessage,
@@ -142,11 +142,18 @@ export class MockBackend implements GitBackend {
   }
 
   async snapshot(): Promise<RepoSnapshot> {
-    const files = this.files.map((f) => ({
-      ...f,
-      size: f.status === "deleted" ? undefined : fixtures.sizes[f.path],
-      lfs: this.inLfs(f.path) || undefined,
-    }));
+    // Like the desktop app: names and what is selected, hunks on request.
+    const files = this.files.map(({ binary: _, ...f }) => {
+      const selection = selectionOf(f);
+      return {
+        ...f,
+        hunks: [],
+        staged: selection === "all",
+        partial: selection === "partial" || undefined,
+        size: f.status === "deleted" ? undefined : fixtures.sizes[f.path],
+        lfs: this.inLfs(f.path) || undefined,
+      };
+    });
     return clone({
       user: this.user,
       files,
@@ -181,6 +188,11 @@ export class MockBackend implements GitBackend {
     });
   }
 
+  async changedFile(path: string) {
+    const file = this.files.find((f) => f.path === path);
+    return file ? clone(file) : null;
+  }
+
   private inLfs(path: string) {
     return this.lfsPatterns.includes(`*.${extension(path)}`);
   }
@@ -193,7 +205,17 @@ export class MockBackend implements GitBackend {
 
   async commitFiles(sha: string) {
     const index = this.commits.findIndex((c) => c.sha === sha);
-    return clone(this.changesAt(Math.max(index, 0)));
+    return clone(this.changesAt(Math.max(index, 0))).map(
+      ({ binary: _, ...file }) => ({ ...file, hunks: [] }),
+    );
+  }
+
+  async commitFile(sha: string, path: string) {
+    const index = this.commits.findIndex((c) => c.sha === sha);
+    const file = this.changesAt(Math.max(index, 0)).find(
+      (f) => f.path === path,
+    );
+    return file ? clone(file) : null;
   }
 
   async fileHistory(path: string) {
@@ -235,7 +257,15 @@ export class MockBackend implements GitBackend {
   }
 
   async stashFiles(index: number) {
-    return clone(this.stash_(index).files);
+    return clone(this.stash_(index).files).map(({ binary: _, ...file }) => ({
+      ...file,
+      hunks: [],
+    }));
+  }
+
+  async stashFile(index: number, path: string) {
+    const file = this.stash_(index).files.find((f) => f.path === path);
+    return file ? clone(file) : null;
   }
 
   async compareBranch(branch: string, base: string) {

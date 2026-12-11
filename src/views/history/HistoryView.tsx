@@ -9,6 +9,7 @@ import {
 } from "lucide-react";
 import { CommitFiles } from "../../diff/CommitFiles";
 import { DiffView } from "../../diff/DiffView";
+import { useFileDiff } from "../../diff/useFileDiff";
 import { unresolved } from "../../git/conflicts";
 import { layoutGraph, type GraphRow } from "../../git/graph";
 import { fileName, shortSha } from "../../git/paths";
@@ -108,11 +109,22 @@ export function HistoryView({
     listed.find((c) => c.sha === sha) ??
     commits.find((c) => c.sha === sha) ??
     listed[0];
-  const files = useAsync(
-    () => (commit ? backend.commitFiles(commit.sha) : Promise.resolve([])),
+  const listing = useAsync(
+    async () =>
+      commit && {
+        sha: commit.sha,
+        files: await backend.commitFiles(commit.sha),
+      },
     [commit?.sha],
   );
-  const current = files?.find((f) => f.path === path) ?? files?.[0];
+  // Right after another commit is picked, the last one's files are still here.
+  const files = listing && listing.sha === commit?.sha ? listing.files : null;
+  const entry = files?.find((f) => f.path === path) ?? files?.[0];
+  const { file: current, loading } = useFileDiff(
+    commit && entry,
+    commit?.sha ?? "",
+    (f) => backend.commitFile(commit!.sha, f.path, f.oldPath),
+  );
   const q = query.toLowerCase();
   const matches = new Set(
     listed.filter(
@@ -300,6 +312,7 @@ export function HistoryView({
               >
                 <DiffView
                   file={current}
+                  loading={loading}
                   context={t("history.context")}
                   revisions={{ before: `${commit.sha}^`, after: commit.sha }}
                   actions={

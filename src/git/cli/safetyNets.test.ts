@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
+import { selectionOf } from "../paths";
 import { CliBackend } from "./CliBackend";
 import {
   cleanup,
@@ -116,10 +117,15 @@ describe("restore a file to an older version", () => {
     expect(read(dir, "Assets/Bark.png")).toBe("bark v1\n");
     expect(read(dir, "Assets/Bark.png.meta")).toContain("maxSize: 2048");
     const { files } = await backend.snapshot();
-    expect(files.map((f) => [f.path, f.status, f.hunks[0].staged])).toEqual([
-      ["Assets/Bark.png", "modified", false],
-      ["Assets/Bark.png.meta", "modified", false],
+    expect(files.map((f) => [f.path, f.status, selectionOf(f)])).toEqual([
+      ["Assets/Bark.png", "modified", "none"],
+      ["Assets/Bark.png.meta", "modified", "none"],
     ]);
+    expect(
+      (await backend.changedFile("Assets/Bark.png"))?.hunks.map(
+        (h) => h.staged,
+      ),
+    ).toEqual([false]);
     // History is untouched until the user saves.
     expect(git(dir, "show", "HEAD:Assets/Bark.png")).toBe("bark v2\n");
   });

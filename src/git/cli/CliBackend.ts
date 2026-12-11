@@ -48,6 +48,7 @@ import {
   parseDiff,
   parseFileLog,
   parseLog,
+  parseNameStatus,
   parseRecentFiles,
   parseRefs,
   parseStages,
@@ -80,9 +81,12 @@ import { pendingLfs, reportProgress } from "./transfers";
 
 /** Untracked text files larger than this are listed without their contents. */
 const MAX_UNTRACKED_TEXT = 512 * 1024;
-/** Reading every new file can be slow in big Unity projects. */
-const MAX_UNTRACKED_READS = 200;
 const LOG_LIMIT = 400;
+/**
+ * Git shows a file past this size as binary instead of comparing its lines,
+ * so one file's diff stays small enough to hand to the window.
+ */
+const DIFF_FILE_LIMIT = "32m";
 const FILE_LOG_LIMIT = 200;
 
 /**
@@ -140,8 +144,11 @@ type ActivityHistory = {
 
 type Tracked = {
   entry: StatusEntry;
-  /** Selected parts first, then the rest, in the same order as FileChange.hunks. */
-  hunks: { staged: boolean; patchHeader: string; raw: RawHunk }[];
+  /**
+   * As changedFile last read them: selected parts first, then the rest, in
+   * the same order as FileChange.hunks. A snapshot reads none.
+   */
+  hunks?: { staged: boolean; patchHeader: string; raw: RawHunk }[];
 };
 
 const toHunk = (raw: RawHunk, staged: boolean): Hunk => ({
@@ -152,7 +159,7 @@ const toHunk = (raw: RawHunk, staged: boolean): Hunk => ({
 
 /** A GitBackend that runs the git command-line tool in a real repository. */
 export class CliBackend implements GitBackend {
-  /** The last snapshot's files, so hunk indices can be turned back into patches. */
+  /** The last snapshot's files, and the hunks read since, to turn their indices back into patches. */
   private tracked = new Map<string, Tracked>();
   private hasHead = false;
   private branch = "";
@@ -244,8 +251,6 @@ export class CliBackend implements GitBackend {
       .then((r) => r.code === 0);
     const [
       statusOut,
-      unstagedOut,
-      stagedOut,
       refsOut,
       stashOut,
       name,
@@ -265,8 +270,6 @@ export class CliBackend implements GitBackend {
         "--branch",
         "--untracked-files=normal",
       ]),
-      this.run(["diff", "--no-color", "--no-ext-diff", "-M"]),
-      this.run(["diff", "--cached", "--no-color", "--no-ext-diff", "-M"]),
       this.run([
         "for-each-ref",
         "--format=%(refname)",
@@ -308,13 +311,7 @@ export class CliBackend implements GitBackend {
               "HEAD",
             ]).then((out) => parseLog(out, status.head))
           : Promise.resolve([] as Commit[]),
-        this.buildFiles(
-          entries,
-          parseDiff(stagedOut),
-          parseDiff(unstagedOut),
-          state,
-          lfsTracking,
-        ),
+        this.buildFiles(entries, state, lfsTracking),
         Promise.all(
           parseStashList(stashOut).map(async (stash) => ({
             ...stash,
@@ -556,77 +553,142 @@ export class CliBackend implements GitBackend {
     return largeBlobs(sizes, GITHUB_LIMIT);
   }
 
+  /**
+   * The changed files as git status lists them. What changed inside each is
+   * left to changedFile: a new project selected for its first commit is
+   * hundreds of megabytes of diff.
+   */
   private async buildFiles(
     entries: StatusEntry[],
-    stagedDiffs: FileDiff[],
-    unstagedDiffs: FileDiff[],
     state: OperationState,
     lfsTracking: boolean,
   ): Promise<FileChange[]> {
-    const staged = new Map(stagedDiffs.map((d) => [d.path, d]));
-    const unstaged = new Map(unstagedDiffs.map((d) => [d.path, d]));
     this.tracked.clear();
-    let reads = 0;
-    const files = await Promise.all(
-      entries.map(async (entry): Promise<FileChange> => {
-        if (entry.conflicted) {
-          this.tracked.set(entry.path, { entry, hunks: [] });
-          return this.conflictFile(entry);
-        }
-        const fromIndex = staged.get(entry.path);
-        let fromWorktree = unstaged.get(entry.path);
-        if (entry.untracked && reads++ < MAX_UNTRACKED_READS) {
-          const bytes = await this.git.readWorktree(entry.path);
-          fromWorktree =
-            bytes && bytes.length <= MAX_UNTRACKED_TEXT && !looksBinary(bytes)
-              ? untrackedDiff(entry.path, new TextDecoder().decode(bytes))
-              : { ...untrackedDiff(entry.path, ""), binary: !!bytes?.length };
-        }
-        const hunks = [
-          ...(fromIndex?.hunks ?? []).map((raw) => ({
-            staged: true,
-            patchHeader: fromIndex!.patchHeader,
-            raw,
-          })),
-          ...(fromWorktree?.hunks ?? []).map((raw) => ({
-            staged: false,
-            patchHeader: fromWorktree!.patchHeader,
-            raw,
-          })),
-        ];
-        this.tracked.set(entry.path, { entry, hunks });
-        const binary = !!(fromIndex?.binary || fromWorktree?.binary);
+    const files = entries.map((entry): FileChange => {
+      this.tracked.set(entry.path, { entry });
+      if (entry.conflicted) {
+        const conflict = this.conflictOf(entry);
         return {
           path: entry.path,
-          oldPath: entry.oldPath,
-          status: fileStatus(entry),
-          hunks: hunks.map((h) => toHunk(h.raw, h.staged)),
-          binary: binary || undefined,
-          // Without hunks, a file counts as selected once all its changes are in the index.
-          staged:
-            entry.index !== "." &&
-            entry.index !== "?" &&
-            entry.worktree === ".",
+          status: conflictStatus(conflict.mine, conflict.theirs),
+          hunks: [],
+          conflict,
         };
-      }),
-    );
+      }
+      const inIndex = entry.index !== "." && entry.index !== "?";
+      return {
+        path: entry.path,
+        oldPath: entry.oldPath,
+        status: fileStatus(entry),
+        hunks: [],
+        staged: inIndex && entry.worktree === ".",
+        partial: (inIndex && entry.worktree !== ".") || undefined,
+      };
+    });
     await this.addResolved(files, state.conflicts);
     await this.addSizes(files, lfsTracking);
     return files;
+  }
+
+  async changedFile(path: string): Promise<FileChange | null> {
+    await this.ensureLoaded();
+    const entry = this.tracked.get(path)?.entry;
+    if (!entry) return null;
+    if (entry.conflicted) {
+      const file = await this.conflictFile(entry);
+      const tracked = this.tracked.get(path);
+      if (tracked) tracked.hunks = [];
+      return file;
+    }
+    const [fromIndex, fromWorktree] = await Promise.all([
+      entry.index !== "." && !entry.untracked
+        ? this.diffOf(entry, true)
+        : undefined,
+      entry.untracked
+        ? this.untrackedFile(path)
+        : entry.worktree !== "."
+          ? this.diffOf(entry, false)
+          : undefined,
+    ]);
+    const hunks = [
+      ...(fromIndex?.hunks ?? []).map((raw) => ({
+        staged: true,
+        patchHeader: fromIndex!.patchHeader,
+        raw,
+      })),
+      ...(fromWorktree?.hunks ?? []).map((raw) => ({
+        staged: false,
+        patchHeader: fromWorktree!.patchHeader,
+        raw,
+      })),
+    ];
+    // A snapshot taken meanwhile has its own entry; these hunks are newer than it.
+    const tracked = this.tracked.get(path);
+    if (tracked) tracked.hunks = hunks;
+    const binary = !!(fromIndex?.binary || fromWorktree?.binary);
+    return {
+      path: entry.path,
+      oldPath: entry.oldPath,
+      status: fileStatus(entry),
+      hunks: hunks.map((h) => toHunk(h.raw, h.staged)),
+      binary: binary || undefined,
+      // Without hunks, a file counts as selected once all its changes are in the index.
+      staged:
+        entry.index !== "." && entry.index !== "?" && entry.worktree === ".",
+    };
+  }
+
+  /** One file's changes in the index (against HEAD) or on disk (against the index). */
+  private async diffOf(entry: StatusEntry, cached: boolean) {
+    const out = await this.run([
+      "-c",
+      `core.bigFileThreshold=${DIFF_FILE_LIMIT}`,
+      "diff",
+      ...(cached ? ["--cached"] : []),
+      "--no-color",
+      "--no-ext-diff",
+      "-M",
+      "--",
+      // Git only sees a rename when it may look at both names.
+      ...(entry.oldPath ? [literal(entry.oldPath)] : []),
+      literal(entry.path),
+    ]);
+    const diffs = parseDiff(out);
+    return diffs.find((d) => d.path === entry.path) ?? diffs[0];
+  }
+
+  /** A new file's contents as one added hunk, unless it is large or binary. */
+  private async untrackedFile(path: string) {
+    const [size] = await this.git.fileSizes([path]);
+    const bytes =
+      size !== null && size <= MAX_UNTRACKED_TEXT
+        ? await this.git.readWorktree(path)
+        : null;
+    return bytes && !looksBinary(bytes)
+      ? untrackedDiff(path, new TextDecoder().decode(bytes))
+      : { ...untrackedDiff(path, ""), binary: !!size };
+  }
+
+  /** Whether each side of a conflict has the file. */
+  private conflictOf(entry: StatusEntry): Conflict {
+    const { ours, theirs } = entry.stages!;
+    return this.operation?.kind === "rebase"
+      ? { mine: theirs, theirs: ours }
+      : { mine: ours, theirs };
   }
 
   /** A file both sides changed: its hunks show how their version differs from mine. */
   private async conflictFile(entry: StatusEntry): Promise<FileChange> {
     const rebase = this.operation?.kind === "rebase";
     const { ours, theirs } = entry.stages!;
-    const conflict: Conflict = rebase
-      ? { mine: theirs, theirs: ours }
-      : { mine: ours, theirs };
+    const conflict = this.conflictOf(entry);
     const [mine, incoming] = rebase ? [":3", ":2"] : [":2", ":3"];
     const diff =
       ours && theirs
         ? parseDiff(
             await this.tryRun([
+              "-c",
+              `core.bigFileThreshold=${DIFF_FILE_LIMIT}`,
               "diff",
               "--no-color",
               "--no-ext-diff",
@@ -715,7 +777,26 @@ export class CliBackend implements GitBackend {
   }
 
   async commitFiles(sha: string) {
+    // Names only: the diff of a first commit of a Unity project is hundreds of megabytes.
     const out = await this.run([
+      "show",
+      "--format=",
+      "--name-status",
+      "-z",
+      "-M",
+      "--diff-merges=first-parent",
+      sha,
+    ]);
+    return parseNameStatus(out).map((file): FileChange => ({
+      ...file,
+      hunks: [],
+    }));
+  }
+
+  async commitFile(sha: string, path: string, oldPath?: string) {
+    const out = await this.run([
+      "-c",
+      `core.bigFileThreshold=${DIFF_FILE_LIMIT}`,
       "show",
       "--format=",
       "--no-color",
@@ -723,8 +804,13 @@ export class CliBackend implements GitBackend {
       "-M",
       "--diff-merges=first-parent",
       sha,
+      "--",
+      // Git only sees a rename when it may look at both names.
+      ...(oldPath ? [literal(oldPath)] : []),
+      literal(path),
     ]);
-    return parseDiff(out).map(diffToChange);
+    const diff = parseDiff(out).find((d) => d.path === path);
+    return diff ? diffToChange(diff) : null;
   }
 
   async fileHistory(path: string) {
@@ -821,12 +907,48 @@ export class CliBackend implements GitBackend {
     const out = await this.run([
       "stash",
       "show",
-      "-p",
-      "--no-color",
+      "--name-status",
+      "-z",
       "--include-untracked",
       `stash@{${index}}`,
     ]);
-    return parseDiff(out).map(diffToChange);
+    return parseNameStatus(out).map((file): FileChange => ({
+      ...file,
+      hunks: [],
+    }));
+  }
+
+  async stashFile(index: number, path: string, oldPath?: string) {
+    const stash = `stash@{${index}}`;
+    const diff = async (args: string[]) =>
+      parseDiff(
+        await this.tryRun([
+          "-c",
+          `core.bigFileThreshold=${DIFF_FILE_LIMIT}`,
+          ...args,
+          "--",
+          ...(oldPath ? [literal(oldPath)] : []),
+          literal(path),
+        ]),
+      ).find((d) => d.path === path);
+    const found =
+      (await diff([
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "-M",
+        `${stash}^1`,
+        stash,
+      ])) ??
+      // Files that were new are kept apart, in the stash's third parent.
+      (await diff([
+        "show",
+        "--format=",
+        "--no-color",
+        "--no-ext-diff",
+        `${stash}^3`,
+      ]));
+    return found ? diffToChange(found) : null;
   }
 
   async compareBranch(branch: string, base: string) {
@@ -908,8 +1030,13 @@ export class CliBackend implements GitBackend {
   }
 
   async setStaged(path: string, staged: boolean, hunk?: number) {
-    const file = await this.trackedFile(path);
-    const target = hunk === undefined ? undefined : file.hunks[hunk];
+    let file = await this.trackedFile(path);
+    // One part of a file: its parts are read when it is shown, or now.
+    if (hunk !== undefined && !file.hunks) {
+      await this.changedFile(path);
+      file = await this.trackedFile(path);
+    }
+    const target = hunk === undefined ? undefined : file.hunks?.[hunk];
     // New files and binary files can only be selected as a whole.
     if (!target || file.entry.untracked || !target.patchHeader) {
       await (staged ? this.add([path]) : this.unstage(file.entry));

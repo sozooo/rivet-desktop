@@ -4,6 +4,7 @@ import {
   largeBlobs,
   parseCheckAttr,
   parseDiff,
+  parseNameStatus,
   parseStages,
   parseStatus,
 } from "./parse";
@@ -57,6 +58,40 @@ describe("parseDiff", () => {
       { kind: "del", text: "old" },
       { kind: "add", text: "new" },
     ]);
+  });
+});
+
+describe("parseNameStatus", () => {
+  it("reads statuses, renames and names with spaces", () => {
+    expect(
+      parseNameStatus(
+        [
+          "A",
+          "Assets/New Scene.unity",
+          "M",
+          "README.md",
+          "D",
+          "old.txt",
+          "R086",
+          "Assets/Tree.png",
+          "Assets/Art/Tree.png",
+          "T",
+          "link",
+          "",
+        ].join("\0"),
+      ),
+    ).toEqual([
+      { path: "Assets/New Scene.unity", status: "added" },
+      { path: "README.md", status: "modified" },
+      { path: "old.txt", status: "deleted" },
+      {
+        path: "Assets/Art/Tree.png",
+        oldPath: "Assets/Tree.png",
+        status: "renamed",
+      },
+      { path: "link", status: "modified" },
+    ]);
+    expect(parseNameStatus("")).toEqual([]);
   });
 });
 

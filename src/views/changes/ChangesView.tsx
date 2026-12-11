@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Archive,
@@ -7,8 +7,9 @@ import {
   History,
 } from "lucide-react";
 import { DiffView } from "../../diff/DiffView";
-import { dirName, fileName } from "../../git/paths";
-import type { StashEntry } from "../../git/types";
+import { useFileDiff } from "../../diff/useFileDiff";
+import { dirName, fileName, type SelectionState } from "../../git/paths";
+import type { FileStatus, StashEntry } from "../../git/types";
 import {
   groupFiles,
   groupSelection,
@@ -34,6 +35,80 @@ import { StashDetail, StashList, useStashName } from "./Stashes";
 const conflictOf = (g: FileGroup) =>
   groupFiles(g).find((f) => f.conflict && !f.conflict.resolution) ??
   groupFiles(g).find((f) => f.conflict);
+
+/**
+ * One file in the list. Memoized on plain values, so a click or a refresh
+ * redraws the rows it changed: a new project is thousands of rows.
+ */
+const FileRow = memo(function FileRow({
+  path,
+  selected,
+  deleted,
+  mark,
+  state,
+  note,
+  open,
+  status,
+  withMeta,
+  onToggle,
+  onSelect,
+}: {
+  path: string;
+  selected: boolean;
+  deleted: boolean;
+  /** A conflict's mark, or "none" for the other files of a stopped merge; a checkbox otherwise. */
+  mark?: "open" | "resolved" | "none";
+  state: SelectionState;
+  /** The second line: the folder, or what a conflict or a .meta-only change says. */
+  note: string;
+  /** The conflict is still to be settled. */
+  open: boolean;
+  /** Left out when the second line already explains the row. */
+  status?: FileStatus;
+  withMeta: boolean;
+  onToggle: (path: string) => void;
+  onSelect: (path: string) => void;
+}) {
+  const { t, mode } = useI18n();
+  const name = fileName(path);
+  return (
+    <div
+      className={`file-row ${selected ? "selected" : ""} ${deleted ? "deleted" : ""}`}
+    >
+      {mark === "none" ? (
+        <span className="conflict-mark" />
+      ) : mark ? (
+        <span
+          className={`conflict-mark ${mark === "resolved" ? "resolved" : ""}`}
+        >
+          {mark === "resolved" ? <CircleCheck /> : <AlertTriangle />}
+        </span>
+      ) : (
+        <Checkbox
+          checked={
+            state === "all" ? true : state === "partial" ? "mixed" : false
+          }
+          label={t(state === "all" ? "changes.exclude" : "changes.include", {
+            name,
+          })}
+          onChange={() => onToggle(path)}
+        />
+      )}
+      <button
+        className="file-select"
+        title={withMeta ? t("meta.withMeta") : undefined}
+        onClick={() => onSelect(path)}
+      >
+        <FileIcon path={path} />
+        <span className="file-label">
+          <span>{name}</span>
+          <small className={open ? "open" : ""}>{note}</small>
+        </span>
+        {status && <StatusIcon status={status} word={mode === "simple"} />}
+      </button>
+    </div>
+  );
+});
 
 export function ChangesView({
   repo,
@@ -63,7 +138,7 @@ export function ChangesView({
   }, [initialPath]);
 
   // An asset and its Unity .meta file are one row, selected together.
-  const groups = groupWithMeta(files);
+  const groups = useMemo(() => groupWithMeta(files), [files]);
   // A stopped merge: conflicts come first, and nothing is picked for a commit.
   const merging = !!operation || files.some((f) => f.conflict);
   // By path, so a settled file whose row git rebuilt keeps its place.
@@ -76,7 +151,16 @@ export function ChangesView({
   const unsaved = others.filter((g) => groupSelection(g) === "none");
   const ordered = merging ? [...conflicts, ...merged, ...unsaved] : groups;
   const currentGroup = ordered.find((g) => g.path === selected) ?? ordered[0];
-  const current = currentGroup && primaryFile(currentGroup);
+  // The list knows names and what is selected; the file on screen gets its hunks.
+  const { file: current, loading } = useFileDiff(
+    // A conflict has its own view, which reads the file itself.
+    currentGroup && !conflictOf(currentGroup)
+      ? primaryFile(currentGroup)
+      : undefined,
+    "changes",
+    (f) => repo.backend.changedFile(f.path),
+    snapshot,
+  );
   const states = groups.map(groupSelection);
   const selectedCount = states.filter((s) => s !== "none").length;
   const allState =
@@ -111,61 +195,64 @@ export function ChangesView({
     });
   };
 
+  // The rows keep these two for good; what they do follows the latest render.
+  const handlers = useRef({
+    toggle: (_: string) => {},
+    select: (_: string) => {},
+  });
+  handlers.current = {
+    toggle: (path) => {
+      const group = groups.find((g) => g.path === path);
+      if (group) toggle(group);
+    },
+    select: (path) => {
+      setSelected(path);
+      setViewingStash(null);
+    },
+  };
+  const onToggle = useCallback(
+    (path: string) => handlers.current.toggle(path),
+    [],
+  );
+  const onSelect = useCallback(
+    (path: string) => handlers.current.select(path),
+    [],
+  );
+
   const fileRow = (g: FileGroup) => {
-    const state = groupSelection(g);
-    const name = fileName(g.path);
     const conflict = conflictOf(g)?.conflict;
     const note = metaOnlyNote(g);
     const status = groupStatus(g);
     return (
-      <div
+      <FileRow
         key={g.path}
-        className={`file-row ${!stash && currentGroup?.path === g.path ? "selected" : ""} ${status === "deleted" && !conflict ? "deleted" : ""}`}
-      >
-        {conflict ? (
-          <span
-            className={`conflict-mark ${conflict.resolution ? "resolved" : ""}`}
-          >
-            {conflict.resolution ? <CircleCheck /> : <AlertTriangle />}
-          </span>
-        ) : merging ? (
-          <span className="conflict-mark" />
-        ) : (
-          <Checkbox
-            checked={
-              state === "all" ? true : state === "partial" ? "mixed" : false
-            }
-            label={t(state === "all" ? "changes.exclude" : "changes.include", {
-              name,
-            })}
-            onChange={() => toggle(g)}
-          />
-        )}
-        <button
-          className="file-select"
-          title={g.meta && g.file ? t("meta.withMeta") : undefined}
-          onClick={() => {
-            setSelected(g.path);
-            setViewingStash(null);
-          }}
-        >
-          <FileIcon path={g.path} />
-          <span className="file-label">
-            <span>{name}</span>
-            <small className={conflict && !conflict.resolution ? "open" : ""}>
-              {conflict
-                ? conflictNote(conflict)
-                : note
-                  ? t(note)
-                  : dirName(g.path) || t("common.repositoryRoot")}
-            </small>
-          </span>
-          {/* A .meta-only change explains itself in the second line. */}
-          {!note && !conflict && (
-            <StatusIcon status={status} word={mode === "simple"} />
-          )}
-        </button>
-      </div>
+        path={g.path}
+        selected={!stash && currentGroup?.path === g.path}
+        deleted={status === "deleted" && !conflict}
+        mark={
+          conflict
+            ? conflict.resolution
+              ? "resolved"
+              : "open"
+            : merging
+              ? "none"
+              : undefined
+        }
+        state={groupSelection(g)}
+        note={
+          conflict
+            ? conflictNote(conflict)
+            : note
+              ? t(note)
+              : dirName(g.path) || t("common.repositoryRoot")
+        }
+        open={!!conflict && !conflict.resolution}
+        // A .meta-only change explains itself in the second line.
+        status={!note && !conflict ? status : undefined}
+        withMeta={!!(g.meta && g.file)}
+        onToggle={onToggle}
+        onSelect={onSelect}
+      />
     );
   };
 
@@ -287,6 +374,7 @@ export function ChangesView({
             ) : (
               <DiffView
                 file={current}
+                loading={loading}
                 context={t("changes.diffContext")}
                 revisions={{ before: "HEAD", after: "worktree" }}
                 actions={

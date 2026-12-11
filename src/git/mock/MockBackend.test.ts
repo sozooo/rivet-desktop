@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { CancelHandle, CancelledError } from "../cancel";
 import { unresolved } from "../conflicts";
 import { lfsPatterns, needsLfs, tooLarge } from "../lfs";
+import { selectionOf } from "../paths";
 import { MockBackend } from "./MockBackend";
 import { demoTransfers } from "./simulate";
 
@@ -73,23 +74,32 @@ describe("MockBackend", () => {
     expect(after.commits[0].summary).toBe("Change things");
     expect(after.commits[0].parents).toEqual([before.commits[0].sha]);
     expect(after.sync.ahead).toBe(before.sync.ahead + 1);
-    expect(await git.commitFiles(after.commits[0].sha)).toHaveLength(
-      before.files.length,
-    );
+    const committed = await git.commitFiles(after.commits[0].sha);
+    expect(committed).toHaveLength(before.files.length);
+    // The list has names only; a file's hunks are read one file at a time.
+    expect(committed.every((f) => f.hunks.length === 0)).toBe(true);
+    const { path } = before.files[0];
+    expect(
+      (await git.commitFile(after.commits[0].sha, path))?.hunks,
+    ).toHaveLength(2);
   });
 
   it("commits only the selected hunk and keeps the rest", async () => {
     const git = new MockBackend("sample");
     const { files } = await git.snapshot();
-    const player = files[0];
+    // The list has names and what is selected; hunks are read per file.
+    expect(files[0].hunks).toEqual([]);
+    expect(selectionOf(files[0])).toBe("none");
+    const player = (await git.changedFile(files[0].path))!;
     expect(player.hunks).toHaveLength(2);
     await git.setStaged(player.path, true, 0);
+    expect(selectionOf((await git.snapshot()).files[0])).toBe("partial");
     await git.commit(message, "staged");
     const after = await git.snapshot();
-    const remaining = after.files.find((f) => f.path === player.path);
+    expect(after.files).toHaveLength(files.length);
+    const remaining = await git.changedFile(player.path);
     expect(remaining?.hunks).toHaveLength(1);
     expect(remaining?.hunks[0].header).toBe(player.hunks[1].header);
-    expect(after.files).toHaveLength(files.length);
   });
 
   it("refuses an empty commit", async () => {
@@ -114,9 +124,7 @@ describe("MockBackend", () => {
     await git.stashPop(0);
     snapshot = await git.snapshot();
     expect(snapshot.files.map((f) => f.path)).toEqual(files.map((f) => f.path));
-    expect(snapshot.files.every((f) => f.hunks.every((h) => !h.staged))).toBe(
-      true,
-    );
+    expect(snapshot.files.every((f) => selectionOf(f) === "none")).toBe(true);
     expect(snapshot.stashes).toHaveLength(stashes.length);
   });
 
@@ -220,9 +228,7 @@ describe("MockBackend safety nets", () => {
     expect(undone.commits).toEqual(saved.commits.slice(1));
     expect(undone.sync.ahead).toBe(saved.sync.ahead - 1);
     expect(undone.files.length).toBeGreaterThan(0);
-    expect(
-      undone.files.every((f) => f.staged || f.hunks.every((h) => h.staged)),
-    ).toBe(true);
+    expect(undone.files.every((f) => selectionOf(f) === "all")).toBe(true);
 
     await git.undoLastCommit(); // the sample's own latest commit
     await expect(git.undoLastCommit()).rejects.toThrow("merge commit");

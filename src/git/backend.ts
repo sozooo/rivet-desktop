@@ -31,9 +31,39 @@ export type TransferOptions = {
  * the desktop build will implement the same interface by running the git CLI.
  */
 export interface GitBackend {
+  /**
+   * The repository as it is now. Its changed files come without hunks (their
+   * `staged` and `partial` tell what is selected); see changedFile.
+   */
   snapshot(): Promise<RepoSnapshot>;
+  /**
+   * What changed in one file of the working tree, hunks included, selected
+   * ones first; null when it has no changes. Hunk numbers given to setStaged
+   * count these.
+   */
+  changedFile(path: string): Promise<FileChange | null>;
+  /**
+   * The files a commit changed, without their hunks: a commit can add a whole
+   * project, and its full diff would not fit in memory. See commitFile.
+   */
   commitFiles(sha: string): Promise<FileChange[]>;
+  /**
+   * What a commit changed in one of its files, hunks included; null when it
+   * didn't touch the file. `oldPath` is where a renamed file came from.
+   */
+  commitFile(
+    sha: string,
+    path: string,
+    oldPath?: string,
+  ): Promise<FileChange | null>;
+  /** The files a stash holds, new ones too, without their hunks. See stashFile. */
   stashFiles(index: number): Promise<FileChange[]>;
+  /** What a stash changed in one of its files, hunks included. */
+  stashFile(
+    index: number,
+    path: string,
+    oldPath?: string,
+  ): Promise<FileChange | null>;
   compareBranch(branch: string, base: string): Promise<Divergence>;
   /**
    * Files that differ between HEAD and `to`: what switching to it rewrites. With
