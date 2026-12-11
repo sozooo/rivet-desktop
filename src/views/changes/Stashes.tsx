@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Archive, ArrowLeft, GitBranch, Trash2, Undo2 } from "lucide-react";
 import { CommitFiles } from "../../diff/CommitFiles";
 import { DiffView } from "../../diff/DiffView";
+import { useFileDiff } from "../../diff/useFileDiff";
 import type { StashEntry } from "../../git/types";
 import { useI18n } from "../../i18n/i18n";
 import { useAsync } from "../../ui/hooks";
@@ -98,7 +99,11 @@ export function StashDetail({
     [stash.index, stash.date],
   );
   const [selected, setSelected] = useState<string>();
-  const current = contents?.find((f) => f.path === selected) ?? contents?.[0];
+  const { file: current, loading } = useFileDiff(
+    contents?.find((f) => f.path === selected) ?? contents?.[0],
+    `stash ${stash.index} ${stash.date}`,
+    (f) => repo.backend.stashFile(stash.index, f.path, f.oldPath),
+  );
   return (
     <>
       <div className="detail-header">
@@ -138,6 +143,7 @@ export function StashDetail({
         >
           <DiffView
             file={current}
+            loading={loading}
             context={t("stash.context")}
             revisions={{
               before: `stash@{${stash.index}}^1`,

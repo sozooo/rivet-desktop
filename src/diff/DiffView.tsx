@@ -32,6 +32,7 @@ export function DiffView({
   revisions,
   banner,
   actions,
+  loading,
 }: {
   file?: FileChange;
   /** What the diff compares, e.g. "Working tree → HEAD". */
@@ -45,6 +46,8 @@ export function DiffView({
   banner?: ReactNode;
   /** Buttons for this file beside the layout switches, e.g. Restore this version. */
   actions?: ReactNode;
+  /** The file's hunks are still being read: show its name, not an empty diff. */
+  loading?: boolean;
 }) {
   const [split, setSplit] = useStoredState("rivet.diff.split", false);
   const [whitespace, setWhitespace] = useStoredState(
@@ -88,7 +91,7 @@ export function DiffView({
           ) : (
             <StatusIcon status={file.status} />
           )}
-          {!preview && !file.binary && (
+          {!preview && !file.binary && !loading && (
             <span className="diff-stats">
               <b>+{added}</b>
               <em>−{removed}</em>
@@ -210,7 +213,13 @@ export function DiffView({
             <span>{sides?.after ?? t("diff.modified")}</span>
           </div>
         )}
+        {!preview && loading && (
+          <div className="preview muted preview-loading">
+            {t("preview.loading")}
+          </div>
+        )}
         {!preview &&
+          !loading &&
           limited.hunks.map((hunk, i) => (
             <DiffHunk
               key={i}
@@ -220,7 +229,7 @@ export function DiffView({
               onToggle={onToggleHunk && (() => onToggleHunk(i))}
             />
           ))}
-        {!preview && limited.shown < limited.total && (
+        {!preview && !loading && limited.shown < limited.total && (
           <div className="diff-limit">
             <span>
               {t("diff.limited", {

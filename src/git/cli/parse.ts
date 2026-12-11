@@ -232,6 +232,36 @@ export function parseDiff(output: string): FileDiff[] {
   return files;
 }
 
+/**
+ * `--name-status -z`: "<status>\0<path>\0", and "R<score>\0<old>\0<new>\0" for
+ * a rename. The files a commit changed, without reading what changed in them.
+ */
+export function parseNameStatus(
+  output: string,
+): Pick<FileDiff, "path" | "oldPath" | "status">[] {
+  const fields = output.replace(/^\n/, "").split("\0");
+  const files: Pick<FileDiff, "path" | "oldPath" | "status">[] = [];
+  for (let i = 0; i + 1 < fields.length; i += 2) {
+    const letter = fields[i][0];
+    if (letter === "R" || letter === "C") {
+      const [oldPath, path] = [fields[i + 1], fields[i + 2]];
+      if (path)
+        files.push(
+          letter === "R"
+            ? { path, oldPath, status: "renamed" }
+            : { path, status: "added" },
+        );
+      i++;
+    } else if (fields[i + 1])
+      files.push({
+        path: fields[i + 1],
+        status:
+          letter === "A" ? "added" : letter === "D" ? "deleted" : "modified",
+      });
+  }
+  return files;
+}
+
 /** A diff for a file git doesn't track yet, built from its contents. */
 export function untrackedDiff(path: string, text: string): FileDiff {
   const body = text.replace(/\r\n/g, "\n").replace(/\n$/, "");

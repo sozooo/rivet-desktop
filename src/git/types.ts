@@ -12,8 +12,13 @@ export type FileChange = {
   oldPath?: string;
   /** Git could not diff it as text; show a preview instead of hunks. */
   binary?: boolean;
-  /** Whether a binary change is selected for the next commit (it has no hunks to tick). */
+  /**
+   * Whether the whole change is selected for the next commit. Says so for a
+   * file without hunks: a binary one, or one whose hunks were not read.
+   */
   staged?: boolean;
+  /** Only some of its changes are selected; like `staged`, for a file without hunks. */
+  partial?: boolean;
   /**
    * Both sides of a merge changed the file. Its status then compares my
    * version with theirs, and its hunks show what theirs does differently.

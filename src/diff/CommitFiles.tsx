@@ -1,4 +1,12 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import {
   ChevronDown,
   ChevronRight,
@@ -11,6 +19,67 @@ import { dirName, fileName, lineStats } from "../git/paths";
 import type { FileChange } from "../git/types";
 import { useI18n } from "../i18n/i18n";
 import { FileIcon, StatusIcon } from "../ui/FileIcon";
+
+/**
+ * Past this many files (a first commit of a whole project) folders start
+ * closed: thousands of rows at once make every click slow.
+ */
+const MANY_FILES = 1000;
+
+/** One folder's rows. Memoized, so picking a file redraws two folders, not all. */
+const FolderGroup = memo(function FolderGroup({
+  folder,
+  files,
+  open,
+  selected,
+  onSelect,
+  onToggle,
+}: {
+  folder: string;
+  files: FileChange[];
+  open: boolean;
+  /** The selected file, when it is in this folder. */
+  selected?: string;
+  onSelect: (path: string) => void;
+  onToggle: (folder: string) => void;
+}) {
+  const { t } = useI18n();
+  return (
+    <div>
+      <button
+        className="commit-folder"
+        title={folder || t("common.repositoryRoot")}
+        onClick={() => onToggle(folder)}
+      >
+        {open ? <ChevronDown /> : <ChevronRight />}
+        <Folder />
+        <span>{folder || t("common.repositoryRoot")}</span>
+        <small>{files.length}</small>
+      </button>
+      {open &&
+        files.map((f) => {
+          // A commit's list comes without hunks, so without counts.
+          const { added, removed } = lineStats(f.hunks);
+          return (
+            <button
+              key={f.path}
+              title={
+                f.hunks.length ? `${f.path} · +${added} −${removed}` : f.path
+              }
+              aria-label={t("files.inspect", { path: f.path })}
+              aria-current={selected === f.path ? "true" : undefined}
+              className={`commit-file ${selected === f.path ? "selected" : ""}`}
+              onClick={() => onSelect(f.path)}
+            >
+              <FileIcon path={f.path} />
+              <span className="commit-file-name">{fileName(f.path)}</span>
+              <StatusIcon status={f.status} />
+            </button>
+          );
+        })}
+    </div>
+  );
+});
 
 /** A searchable, folder-grouped file list beside the diff of the selected file. */
 export function CommitFiles({
@@ -26,8 +95,21 @@ export function CommitFiles({
 }) {
   const [query, setQuery] = useState(""),
     [collapsed, setCollapsed] = useState(false),
-    [width, setWidth] = useState(245),
-    [closed, setClosed] = useState<string[]>([]);
+    [width, setWidth] = useState(245);
+  const startOpen = files.length <= MANY_FILES;
+  /** Folders opened or closed by hand; the selected file's folder starts open. */
+  const [toggled, setToggled] = useState<string[]>(() =>
+    startOpen || selected === undefined ? [] : [dirName(selected)],
+  );
+  const toggle = useCallback(
+    (folder: string) =>
+      setToggled((all) =>
+        all.includes(folder)
+          ? all.filter((x) => x !== folder)
+          : [...all, folder],
+      ),
+    [],
+  );
   const listRef = useRef<HTMLDivElement>(null);
   const { t } = useI18n();
   useEffect(() => {
@@ -40,12 +122,23 @@ export function CommitFiles({
     else if (target.bottom > bounds.bottom)
       list.scrollTop += target.bottom - bounds.bottom;
   }, [selected, collapsed, query]);
-  const filtered = files.filter((f) =>
-    f.path.toLowerCase().includes(query.toLowerCase()),
-  );
-  const groups = Array.from(
-    new Set(filtered.map((f) => dirName(f.path))),
-  ).sort();
+  const filtered = useMemo(() => {
+    const q = query.toLowerCase();
+    return files.filter((f) => f.path.toLowerCase().includes(q));
+  }, [files, query]);
+  // One pass, however many folders: a first commit can list thousands of files.
+  const groups = useMemo(() => {
+    const folders = new Map<string, FileChange[]>();
+    for (const file of filtered) {
+      const folder = dirName(file.path);
+      const inFolder = folders.get(folder);
+      if (inFolder) inFolder.push(file);
+      else folders.set(folder, [file]);
+    }
+    return [...folders].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  }, [filtered]);
+  // A search opens every folder it finds something in, unless that is most of a huge list.
+  const showMatches = !!query && filtered.length <= MANY_FILES;
   const resize = (delta: number) =>
     setWidth((w) => Math.max(200, Math.min(340, w + delta)));
   return (
@@ -96,54 +189,21 @@ export function CommitFiles({
               tabIndex={0}
               aria-label={t("files.list")}
             >
-              {groups.map((folder) => {
-                const open = !closed.includes(folder) || !!query;
-                const inFolder = filtered.filter(
-                  (f) => dirName(f.path) === folder,
-                );
-                return (
-                  <div key={folder}>
-                    <button
-                      className="commit-folder"
-                      title={folder || t("common.repositoryRoot")}
-                      onClick={() =>
-                        setClosed((c) =>
-                          c.includes(folder)
-                            ? c.filter((x) => x !== folder)
-                            : [...c, folder],
-                        )
-                      }
-                    >
-                      {open ? <ChevronDown /> : <ChevronRight />}
-                      <Folder />
-                      <span>{folder || t("common.repositoryRoot")}</span>
-                      <small>{inFolder.length}</small>
-                    </button>
-                    {open &&
-                      inFolder.map((f) => {
-                        const { added, removed } = lineStats(f.hunks);
-                        return (
-                          <button
-                            key={f.path}
-                            title={`${f.path} · +${added} −${removed}`}
-                            aria-label={t("files.inspect", { path: f.path })}
-                            aria-current={
-                              selected === f.path ? "true" : undefined
-                            }
-                            className={`commit-file ${selected === f.path ? "selected" : ""}`}
-                            onClick={() => onSelect(f.path)}
-                          >
-                            <FileIcon path={f.path} />
-                            <span className="commit-file-name">
-                              {fileName(f.path)}
-                            </span>
-                            <StatusIcon status={f.status} />
-                          </button>
-                        );
-                      })}
-                  </div>
-                );
-              })}
+              {groups.map(([folder, inFolder]) => (
+                <FolderGroup
+                  key={folder}
+                  folder={folder}
+                  files={inFolder}
+                  open={showMatches || toggled.includes(folder) !== startOpen}
+                  selected={
+                    selected !== undefined && dirName(selected) === folder
+                      ? selected
+                      : undefined
+                  }
+                  onSelect={onSelect}
+                  onToggle={toggle}
+                />
+              ))}
               {!filtered.length && (
                 <p className="list-empty">{t("files.noMatches")}</p>
               )}

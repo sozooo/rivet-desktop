@@ -1,5 +1,6 @@
 import { Check, CheckCircle2, GitMerge } from "lucide-react";
 import { DiffView } from "../../diff/DiffView";
+import { useFileDiff } from "../../diff/useFileDiff";
 import { conflictRevisions } from "../../git/conflicts";
 import { fileKind } from "../../git/fileKinds";
 import type { Conflict, Operation, Side } from "../../git/types";
@@ -66,7 +67,14 @@ export function ConflictView({
   const sides = useSides(snapshot.operation);
   const conflicted = groupFiles(group).filter((f) => f.conflict);
   const primary = primaryFile(group);
-  const file = conflicted.includes(primary) ? primary : conflicted[0];
+  const listed = conflicted.includes(primary) ? primary : conflicted[0];
+  // How their version differs from mine is read for the file on screen.
+  const { file = listed, loading } = useFileDiff(
+    listed,
+    "changes",
+    (f) => repo.backend.changedFile(f.path),
+    snapshot,
+  );
   const conflict = file.conflict!;
   const chosen = conflict.resolution;
 
@@ -95,6 +103,8 @@ export function ConflictView({
   // Fixing a file by hand means editing text; a picture can only be one version or the other.
   const byHand =
     mode === "full" &&
+    // Whether it is text is known once the file was read.
+    !loading &&
     kind === "code" &&
     conflict.mine &&
     conflict.theirs &&
@@ -157,6 +167,7 @@ export function ConflictView({
     <SideLabels.Provider value={{ before: sides.mine, after: sides.theirs }}>
       <DiffView
         file={file}
+        loading={loading}
         context={`${sides.mine} → ${sides.theirs}`}
         revisions={conflictRevisions(file, snapshot.operation)}
         banner={card}
